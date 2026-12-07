@@ -79,6 +79,7 @@ export default class Ambientlight {
   previousFrameTime = 0;
   previousDrawTime = 0;
   clearTime = 0;
+  protectedContentStreak = 0;
 
   constructor(videoElem, appElem, mastheadElem) {
     return async function AmbientlightConstructor() {
@@ -469,6 +470,7 @@ export default class Ambientlight {
 
         this.barDetection.cancel();
         this.burnedCaptionMasks = [];
+        this.protectedContentStreak = 0;
         if (this.burnedCaptionLayer) this.burnedCaptionLayer.hidden = true;
 
         // Prevent any old frames from being drawn
@@ -1297,6 +1299,7 @@ Video ready state: ${readyStateToString(videoElem?.readyState)}`);
     this.barDetection?.reset();
     this.burnedCaptionMasks = [];
     this.keepHorizontalBars = false;
+    this.protectedContentStreak = 0;
     this.hasBurnedCaptions = false;
     this.setHorizontalBars(0);
     this.setVerticalBars(0);
@@ -3080,10 +3083,21 @@ Video ready state: ${readyStateToString(videoElem?.readyState)}`);
     const partiallyClipped = captions.some((mask) =>
       captionDepth(mask) - mask.h / mask.height < crop && captionDepth(mask) > crop + 1e-6
     );
-    if (crop && (partiallyClipped || subtitles.some((strip) => strip.protectedContent))) {
-      this.keepHorizontalBars = true;
+    const hasProtected =
+      crop > 0 &&
+      (partiallyClipped || subtitles.some((strip) => strip.protectedContent));
+    if (hasProtected) {
+      this.protectedContentStreak = (this.protectedContentStreak ?? 0) + 1;
+      if (this.protectedContentStreak >= 2) {
+        this.keepHorizontalBars = true;
+      }
+    } else if (horizontalPercentage !== undefined) {
+      this.protectedContentStreak = 0;
     }
-    const masks = this.keepHorizontalBars ? [] : captions.filter((mask) => captionDepth(mask) <= crop + 1e-6);
+    const masks =
+      this.keepHorizontalBars || partiallyClipped
+        ? []
+        : captions.filter((mask) => captionDepth(mask) <= crop + 1e-6);
     const scalingChanged = masks.length > 0 && !this.hasBurnedCaptions;
     this.hasBurnedCaptions ||= masks.length > 0;
     this.burnedCaptionMasks = masks;
