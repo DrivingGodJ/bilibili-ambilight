@@ -4,7 +4,7 @@
 // @name:zh-CN   Bilibili 环境光
 // @name:en      Ambient light for Bilibili
 // @namespace    https://github.com/DrivingGodJ/bilibili-ambilight
-// @version      0.1.8
+// @version      0.1.9
 // @description  讓 Bilibili 影片的色彩延伸到播放器四周。支援自動去黑邊、等比縮放與跟隨系統深淺色。（非官方）
 // @description:zh-CN  让 Bilibili 视频的色彩延伸到播放器四周。支持自动去黑边、等比缩放和跟随系统深浅色。（非官方）
 // @description:en  Extends video colors around the Bilibili player with ambient light. Includes automatic black-bar removal, proportional zoom, and system-aware themes. Unofficial.
@@ -1854,7 +1854,7 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
 
   var buildTarget = "userscript";
 
-  var buildVersion = "0.1.8";
+  var buildVersion = "0.1.9";
 
   const globalScope = globalThis;
   const isExtensionBuild = buildTarget === 'extension';
@@ -2440,6 +2440,7 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
     let catchedWorkerCreationError = false;
     let canvas;
     let canvasIsCreatedInWorker = false;
+    let captionCtx;
     let ctx;
     let globalRunId = 0;
     let globalXOffsetIndex = 0;
@@ -2656,6 +2657,7 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
       const barRatio = new Float32Array(scanLimit + 1);
       const wingBarRatio = new Float32Array(scanLimit + 1);
       const edgeStep = new Float32Array(scanLimit + 1);
+      const darkNeutral = new Uint8Array(scanLimit + 1);
       let wingTotal = 0;
       for (let i = 0; i < profileSampleCount; i++) {
         if (sampleX[i] < wingLeft || sampleX[i] > wingRight) {
@@ -2676,6 +2678,8 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
           const r = profilePixel[0];
           const g = profilePixel[1];
           const b = profilePixel[2];
+          const peak = Math.max(r, g, b);
+          if (peak <= 38 && peak - Math.min(r, g, b) <= 8) darkNeutral[k]++;
           const rgbOff = i * 3;
           rgbRow[rgbOff] = r;
           rgbRow[rgbOff + 1] = g;
@@ -2725,7 +2729,8 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
       return {
         barRatio,
         wingBarRatio,
-        edgeStep
+        edgeStep,
+        darkNeutral
       };
     }
     function detectSideBoundary(profile, maxDepth, maxY) {
@@ -2961,77 +2966,182 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
       }
       return edges;
     }
-    const inspectBorder = (depth, end, barColor = [0, 0, 0]) => {
+    function greenPadding(frame) {
+      const {
+        width,
+        height,
+        data
+      } = frame;
+      const scan = (vertical, end) => {
+        const size = vertical ? width : height;
+        const span = vertical ? height : width;
+        const limit = Math.floor(size * 0.018);
+        for (let k = 0; k <= limit; k++) {
+          const pos = end ? size - 1 - k : k;
+          let matches = 0;
+          for (let j = 0; j < 64; j++) {
+            const along = Math.floor((j + 0.5) * span / 64);
+            const i = (vertical ? along * width + pos : pos * width + along) * 4;
+            if (data[i] <= 14 && data[i + 2] <= 14 && data[i + 1] >= 75) matches++;
+          }
+          if (matches < 61) {
+            return k && matches < 16 ? (k + 0.5) / size : 0;
+          }
+        }
+        return 0;
+      };
+      return [scan(false, false), scan(true, true), scan(false, true), scan(true, false)];
+    }
+    function inspectBorder(frame, depth, end, barColor, fullHeight = frame.height) {
       const {
         data,
         width,
         height
-      } = image.imageData;
-      const [barR, barG, barB] = barColor;
-      let lo = width,
-        hi = -1,
-        near = height,
-        far = -1,
-        count = 0,
-        bright = 0;
+      } = frame;
+      const [r, g, b] = barColor;
+      const offset = (x, k) => ((end ? height - 1 - k : k) * width + x) * 4;
+      const ink = i => Math.max(data[i] - r, data[i + 1] - g, data[i + 2] - b);
+      const minPixels = Math.max(2, Math.round(width * 0.002));
+      const bands = [];
+      let band;
       for (let k = 0; k < depth; k++) {
-        for (let along = 0; along < width; along++) {
-          const i = ((end ? height - 1 - k : k) * width + along) * 4;
-          const dr = Math.max(0, data[i] - barR);
-          const dg = Math.max(0, data[i + 1] - barG);
-          const db = Math.max(0, data[i + 2] - barB);
-          const excess = Math.max(dr, dg, db);
-          if (data[i + 3] === 255 && excess < (k === depth - 1 ? 46 : 24)) continue;
-          lo = Math.min(lo, along);
-          hi = Math.max(hi, along);
-          near = Math.min(near, k);
-          far = Math.max(far, k);
-          count++;
-          if (excess >= 64) bright++;
+        let lit = 0;
+        for (let i = offset(0, k), stop = i + width * 4; i < stop; i += 4) {
+          if (ink(i) >= 32) lit++;
+        }
+        if (lit < minPixels || lit > width * 0.85) continue;
+        if (!band || k - band.far > 2) {
+          band = {
+            near: k,
+            far: k
+          };
+          bands.push(band);
+        }
+        band.far = k;
+      }
+      const lines = [];
+      const gap = Math.round(width * 0.055);
+      for (const {
+        near,
+        far
+      } of bands) {
+        const h = far - near + 1;
+        if (h < Math.max(3, fullHeight * 0.006)) continue;
+        const groups = [];
+        let group;
+        for (let x = 0; x < width; x++) {
+          let count = 0,
+            bright = 0;
+          for (let k = near; k <= far; k++) {
+            const value = ink(offset(x, k));
+            if (value >= 32) count++;
+            if (value >= 54) bright++;
+          }
+          if (!count) continue;
+          if (!group || x - group.hi > gap) {
+            group = {
+              lo: x,
+              hi: x,
+              count: 0,
+              bright: 0
+            };
+            groups.push(group);
+          }
+          group.hi = x;
+          group.count += count;
+          group.bright += bright;
+        }
+        if (!end) {
+          const middle = near + far >> 1;
+          const track = ink(offset(0, middle));
+          if (groups.length >= 3 || track >= 22 && track <= 40) continue;
+        }
+        for (const {
+          lo,
+          hi,
+          count,
+          bright
+        } of groups) {
+          const w = hi - lo + 1;
+          const center = (lo + hi + 1) / (2 * width);
+          const density = count / (w * h);
+          if (center < 0.29 || center > 0.71 || w < Math.max(3, h * 0.32) || w > width * 0.96 || bright < Math.max(6, count * 0.18) || density < 0.035 || density > 0.88) continue;
+          if (far >= depth - 1 || h > depth * 0.94) return {
+            protectedContent: true
+          };
+          lines.push({
+            near,
+            far,
+            lo,
+            hi
+          });
         }
       }
-      if (!count) return {};
+      if (!lines.length) return {};
+      const lo = Math.min(...lines.map(line => line.lo));
+      const hi = Math.max(...lines.map(line => line.hi));
+      const near = lines[0].near;
+      const far = lines[lines.length - 1].far;
       const w = hi - lo + 1,
         h = far - near + 1;
-      const cornerLogo = !end && h <= depth * 0.8 && (hi < width * 0.27 || lo >= width * 0.73);
-      if (cornerLogo && count <= width * depth * 0.15) return {};
-      const center = (lo + hi) / (2 * width);
-      if (bright < 16 || bright < count * 0.35 || h < 4 || w < h * 1.15 || count > width * depth * 0.28 || count > w * h * 0.9 || center < 0.3 || center > 0.7 || lo < width * 0.07 || hi > width * 0.93) {
-        return {};
-      }
-      if (far >= depth - 1 || h > depth * 0.9) return {
-        protectedContent: true
-      };
-      const yStart = end ? height - 1 - far : near;
       const pixels = new Uint8ClampedArray(w * h * 4);
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          const src = ((yStart + y) * width + lo + x) * 4;
-          const dr = Math.max(0, data[src] - barR);
-          const dg = Math.max(0, data[src + 1] - barG);
-          const db = Math.max(0, data[src + 2] - barB);
-          const alpha = Math.max(dr, dg, db);
-          if (alpha < 24) continue;
-          const dst = (y * w + x) * 4;
-          pixels[dst + 0] = Math.round(dr * 255 / alpha);
-          pixels[dst + 1] = Math.round(dg * 255 / alpha);
-          pixels[dst + 2] = Math.round(db * 255 / alpha);
-          pixels[dst + 3] = alpha;
+      for (const line of lines) {
+        for (let k = line.near; k <= line.far; k++) {
+          for (let x = line.lo; x <= line.hi; x++) {
+            const i = offset(x, k);
+            const alpha = ink(i);
+            if (alpha < 24) continue;
+            const dst = ((end ? far - k : k - near) * w + x - lo) * 4;
+            pixels[dst] = (data[i] - r) * 255 / alpha;
+            pixels[dst + 1] = (data[i + 1] - g) * 255 / alpha;
+            pixels[dst + 2] = (data[i + 2] - b) * 255 / alpha;
+            pixels[dst + 3] = alpha;
+          }
         }
       }
       return {
         caption: {
           x: lo / width,
-          y: yStart / height,
+          y: (end ? fullHeight - 1 - far : near) / fullHeight,
           w,
           h,
           width,
-          height,
+          height: fullHeight,
           pixels,
           bottom: end
         }
       };
-    };
+    }
+    function excludeOverlays(profile, end, color, maxDepth) {
+      const {
+        barRatio,
+        wingBarRatio,
+        darkNeutral
+      } = profile;
+      let start = 0;
+      for (let k = 3; k < maxDepth - 2; k++) {
+        if (!start) {
+          if (barRatio[k] < 0.96 && barRatio[k - 1] >= 0.96) start = k;
+          continue;
+        }
+        if (k - start > image.height * 0.085) break;
+        if (Math.min(barRatio[k], barRatio[k + 1], barRatio[k + 2]) < 0.96) continue;
+        if (k - start >= 3) {
+          const chapter = !end && darkNeutral.subarray(start, k).every(count => count >= profileSampleCount * 0.65);
+          if (!chapter) {
+            const {
+              caption
+            } = inspectBorder(image.imageData, k + 2, end, color);
+            if (!caption) break;
+            const lastInk = Math.round((end ? 1 - caption.y : caption.y + caption.h / image.height) * image.height);
+            if (lastInk < k - 2) break;
+          }
+          barRatio.fill(1, start, k);
+          wingBarRatio.fill(1, start, k);
+        }
+        start = 0;
+      }
+    }
     const workerDetectBarSizeLinesX = new Uint16Array(scanlinesAmount);
     const profileSampleX = new Uint16Array(profileSampleCount);
     try {
@@ -3079,6 +3189,10 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
         }
         const profileA = buildAxisProfile(yAxis, false, color, tol, profileSampleX, scanLimit);
         const profileB = buildAxisProfile(yAxis, true, color, tol, profileSampleX, scanLimit);
+        if (yAxis === 'height') {
+          excludeOverlays(profileA, false, color, maxDepth);
+          excludeOverlays(profileB, true, color, maxDepth);
+        }
         const sideA = detectSideBoundary(profileA, maxDepth, maxY);
         const sideB = detectSideBoundary(profileB, maxDepth, maxY);
         if (sideA.rejected || sideB.rejected) {
@@ -3173,6 +3287,44 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
           return;
         }
         const id = e.data.id;
+        if (e.data.type === 'captions') {
+          const {
+            bitmap,
+            frame,
+            depth,
+            fullHeight,
+            color
+          } = e.data;
+          try {
+            let pixels = frame;
+            if (bitmap) {
+              var _captionCtx, _captionCtx2;
+              if (((_captionCtx = captionCtx) === null || _captionCtx === void 0 ? void 0 : _captionCtx.canvas.width) !== bitmap.width || ((_captionCtx2 = captionCtx) === null || _captionCtx2 === void 0 ? void 0 : _captionCtx2.canvas.height) !== bitmap.height) {
+                captionCtx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d', {
+                  willReadFrequently: true
+                });
+              }
+              captionCtx.drawImage(bitmap, 0, 0);
+              pixels = captionCtx.getImageData(0, 0, bitmap.width, bitmap.height);
+            }
+            const strips = [false, true].map(end => inspectBorder(pixels, depth, end, color, fullHeight));
+            const buffers = strips.filter(s => s.caption).map(s => s.caption.pixels.buffer);
+            this.postMessage({
+              type: 'captions',
+              id,
+              strips
+            }, buffers);
+          } catch (error) {
+            this.postMessage({
+              type: 'captions',
+              id,
+              error
+            });
+          } finally {
+            bitmap === null || bitmap === void 0 ? void 0 : bitmap.close();
+          }
+          return;
+        }
         globalRunId = id;
         try {
           if (e.data.type === 'cancellation') {
@@ -3180,6 +3332,7 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
             return;
           }
           if (e.data.type === 'clear') {
+            captionCtx = undefined;
             globalXOffsetIndex = 0;
             if (canvas && canvasIsCreatedInWorker && canvas.width !== 1 && canvas.height !== 1) createCanvas(1, 1);
             return;
@@ -3222,22 +3375,16 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
             return;
           }
           const subtitleStrips = [];
-          if (horizontalBarSizeInfo && !horizontalBarSizeInfo.isDarkFrame) {
-            const depth = Math.ceil(Math.max(horizontalBarSizeInfo.percentage || 0, currentHorizontalPercentage || 0) * image.height / 100);
-            if (depth >= 7) {
-              for (const [end, edges] of [[false, horizontalBarSizeInfo.topEdges], [true, horizontalBarSizeInfo.bottomEdges]]) {
-                const validRows = Array.from(edges || []).filter(edge => !edge.deviates).map(edge => edge.yIndex - Number(end)).sort((a, b) => a - b);
-                const pictureRow = validRows[Math.floor(validRows.length / 2)];
-                const stripDepth = Math.min(depth, pictureRow - 3);
-                if (stripDepth >= 7) {
-                  subtitleStrips.push(inspectBorder(stripDepth, end, horizontalBarSizeInfo.color));
-                }
-              }
+          const depth = Math.floor(((horizontalBarSizeInfo === null || horizontalBarSizeInfo === void 0 ? void 0 : horizontalBarSizeInfo.percentage) || currentHorizontalPercentage || 0) * image.height / 100);
+          if (depth >= 7 && horizontalBarSizeInfo && horizontalBarSizeInfo.percentage !== currentHorizontalPercentage) {
+            for (const end of [false, true]) {
+              subtitleStrips.push(inspectBorder(image.imageData, depth - 1, end, horizontalBarSizeInfo.color));
             }
           }
           ctx.clearRect(0, 0, canvas.width, canvas.height);
           this.postMessage({
             id,
+            greenEdges: greenPadding(image.imageData),
             horizontalBarSizeInfo,
             verticalBarSizeInfo,
             subtitleStrips
@@ -3284,9 +3431,11 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
           vertical: undefined
         };
         this.changes = [];
-        this.hadSubtitles = false;
+        this.captionCanvas = undefined;
+        this.captionContext = undefined;
       };
       this.clear = () => {
+        this.clearCaptions();
         this.runId++;
         if (this.worker) {
           this.worker.postMessage({
@@ -3301,6 +3450,7 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
         }
       };
       this.cancel = () => {
+        this.clearCaptions();
         this.runId++;
         if (this.worker) {
           this.worker.postMessage({
@@ -3314,6 +3464,7 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
           this.timeout = undefined;
         }
       };
+      this.captionId = 0;
       this.detect = async (buffer, detectColored, offsetPercentage, detectHorizontal, currentHorizontalPercentage, detectVertical, currentVerticalPercentage, ratio, allowedToTransfer, averageHistorySize, allowedAnomaliesPercentage, allowedUnevenBarsPercentage, callback) => {
         if (this.running) {
           return;
@@ -3325,6 +3476,7 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
           this.worker = await workerFromCode(workerCode);
           const stack = new Error().stack;
           this.worker.onmessage = e => {
+            if (e.data.type === 'captions') return this.receiveCaptions(e.data);
             if (this.onWorkerMessageListener) {
               return this.onWorkerMessageListener(e);
             }
@@ -3337,6 +3489,7 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
             }
           };
           this.worker.onerror = err => {
+            this.clearCaptions();
             if (!(err instanceof Error)) {
               const details = err;
               err = new Error(`bar-detection-worker.js: ${err.message ?? 'Unknown error'}`);
@@ -3412,7 +3565,8 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
             this.onWorkerRejectListener = err => reject(err);
             this.onWorkerMessageListener = async e => {
               try {
-                if (e.data.id !== this.runId) {
+                if (e.data.id !== runId) return;
+                if (runId !== this.runId || this.ambientlight.videoElem.seeking) {
                   resolve();
                   return;
                 }
@@ -3435,7 +3589,7 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
                 let verticalPercentage = this.averagePercentage(verticalBarSizeInfo, this.current.vertical, minPercentage, this.history.vertical, averageHistorySize);
                 let barsFound = horizontalPercentage !== undefined || verticalPercentage !== undefined;
                 await this.ambientlight.stats.updateBarDetectionResult(barsFound, horizontalBarSizeInfo, verticalBarSizeInfo, horizontalPercentage ?? currentHorizontalPercentage ?? 0, verticalPercentage ?? currentVerticalPercentage ?? 0);
-                if (e.data.id !== this.runId) {
+                if (runId !== this.runId || this.ambientlight.videoElem.seeking) {
                   resolve();
                   return;
                 }
@@ -3464,12 +3618,14 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
                     color: verticalBarSizeInfo.color
                   };
                 }
-                const subtitles = e.data.subtitleStrips;
-                const hasSubtitles = subtitles.some(strip => strip.caption || strip.protectedContent);
-                if (barsChanged || hasSubtitles || this.hadSubtitles) {
-                  callback(horizontalPercentage, verticalPercentage, subtitles);
+                const greenEdges = e.data.greenEdges;
+                const edgeChanged = greenEdges.some((edge, i) => {
+                  var _this$ambientlight$gr;
+                  return edge !== (((_this$ambientlight$gr = this.ambientlight.greenEdges) === null || _this$ambientlight$gr === void 0 ? void 0 : _this$ambientlight$gr[i]) || 0);
+                });
+                if (barsChanged || edgeChanged) {
+                  callback(horizontalPercentage, verticalPercentage, horizontalPercentage !== undefined && horizontalPercentage !== currentHorizontalPercentage ? e.data.subtitleStrips : undefined, greenEdges);
                 }
-                this.hadSubtitles = hasSubtitles;
                 resolve();
               } catch (ex) {
                 reject(ex);
@@ -3569,6 +3725,73 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
         }
       };
       this.ambientlight = ambientlight;
+    }
+    clearCaptions() {
+      this.pendingCaption = undefined;
+      this.lastCaptionTime = undefined;
+    }
+    detectCaptions(video, percentage, callback) {
+      var _this$captionCanvas, _this$captionCanvas$t, _this$captionCanvas2;
+      if (!this.worker || !percentage || !video.videoWidth || !video.videoHeight || video.seeking || video.readyState < 2) return;
+      const time = video.currentTime;
+      if (this.pendingCaption && (!video.paused || this.pendingCaption.time === time)) return;
+      if (time === this.lastCaptionTime || !video.paused && Math.abs(time - this.lastCaptionTime) < 0.075) return;
+      const scale = Math.min(1, 1440 / video.videoWidth, 900 / video.videoHeight);
+      const width = Math.round(video.videoWidth * scale);
+      const fullHeight = Math.round(video.videoHeight * scale);
+      const depth = Math.floor(fullHeight * percentage / 100) - 1;
+      if (depth < 4) return;
+      if (((_this$captionCanvas = this.captionCanvas) === null || _this$captionCanvas === void 0 ? void 0 : _this$captionCanvas.width) !== width || this.captionCanvas.height !== depth * 2) {
+        this.captionCanvas = new SafeOffscreenCanvas(width, depth * 2);
+        this.captionContext = this.captionCanvas.getContext('2d', {
+          willReadFrequently: !!this.worker.isFallbackWorker
+        });
+      }
+      const ctx = this.captionContext;
+      const srcDepth = depth * video.videoHeight / fullHeight;
+      ctx.drawImage(video, 0, 0, video.videoWidth, srcDepth, 0, 0, width, depth);
+      ctx.drawImage(video, 0, video.videoHeight - srcDepth, video.videoWidth, srcDepth, 0, depth, width, depth);
+      const bitmap = this.worker.isFallbackWorker ? undefined : (_this$captionCanvas$t = (_this$captionCanvas2 = this.captionCanvas).transferToImageBitmap) === null || _this$captionCanvas$t === void 0 ? void 0 : _this$captionCanvas$t.call(_this$captionCanvas2);
+      const frame = bitmap ? undefined : ctx.getImageData(0, 0, width, depth * 2);
+      const id = ++this.captionId;
+      this.lastCaptionTime = time;
+      this.pendingCaption = {
+        id,
+        callback,
+        video,
+        time
+      };
+      try {
+        var _this$current$horizon2;
+        this.worker.postMessage({
+          type: 'captions',
+          id,
+          bitmap,
+          frame,
+          depth,
+          fullHeight,
+          color: ((_this$current$horizon2 = this.current.horizontal) === null || _this$current$horizon2 === void 0 ? void 0 : _this$current$horizon2.color) ?? [0, 0, 0]
+        }, bitmap ? [bitmap] : undefined);
+      } catch (error) {
+        this.clearCaptions();
+        bitmap === null || bitmap === void 0 ? void 0 : bitmap.close();
+        throw error;
+      }
+    }
+    receiveCaptions({
+      id,
+      strips,
+      error
+    }) {
+      const pending = this.pendingCaption;
+      if (!pending || id !== pending.id) return;
+      this.pendingCaption = undefined;
+      if (error) {
+        ErrorReporter.captureException(error);
+        return;
+      }
+      if (pending.video.seeking || Math.abs(pending.video.currentTime - pending.time) > 0.3) return;
+      pending.callback(undefined, undefined, strips);
     }
     averagePercentage(barSizeInfo = {}, currentInfo = {}, minPercentage, history, averageHistorySize) {
       const {
@@ -7880,7 +8103,10 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
         try {
           this.checkGetImageDataAllowed();
           if (!this.settings.autoCrop || !this.settings.enabled || !this.isOnVideoPage || this.videoElem.seeking || this.videoElem.readyState < 2 || this.videoElem.ended || this.isHidden || !this.getImageDataAllowed) return;
-          await this.barDetection.detect(this.shouldDrawDirectlyFromVideoElem() || !this.projectorBuffer || (this.projectorBuffer.elem.height < 256 || this.projectorBuffer.elem.width < 256) && this.projectorBuffer.elem.height < this.videoElem.videoHeight ? this.videoElem : this.projectorBuffer.elem, this.settings.detectColoredHorizontalBarSizeEnabled, this.settings.detectHorizontalBarSizeOffsetPercentage, this.settings.detectHorizontalBarSizeEnabled, this.settings.horizontalBarsClipPercentage, this.settings.detectVerticalBarSizeEnabled, this.settings.verticalBarsClipPercentage, this.p ? this.p.h / this.p.w : 1, !this.settings.frameBlending, this.settings.barSizeDetectionAverageHistorySize || 1, this.settings.barSizeDetectionAllowedElementsPercentage || 20, this.settings.barSizeDetectionAllowedUnevenBarsPercentage || 20, wrapErrorHandler(this.scheduleBarSizeDetectionCallback));
+          const callback = this.onCropSample;
+          const horizontal = this.detectedHorizontal ?? this.settings.horizontalBarsClipPercentage;
+          this.barDetection.detectCaptions(this.videoElem, horizontal, callback);
+          await this.barDetection.detect(this.shouldDrawDirectlyFromVideoElem() || !this.projectorBuffer || (this.projectorBuffer.elem.height < 256 || this.projectorBuffer.elem.width < 256) && this.projectorBuffer.elem.height < this.videoElem.videoHeight ? this.videoElem : this.projectorBuffer.elem, this.settings.detectColoredHorizontalBarSizeEnabled, this.settings.detectHorizontalBarSizeOffsetPercentage, this.settings.detectHorizontalBarSizeEnabled, horizontal, this.settings.detectVerticalBarSizeEnabled, this.settings.verticalBarsClipPercentage, this.p ? this.p.h / this.p.w : 1, !this.settings.frameBlending, this.settings.barSizeDetectionAverageHistorySize || 1, this.settings.barSizeDetectionAllowedElementsPercentage || 20, this.settings.barSizeDetectionAllowedUnevenBarsPercentage || 20, callback);
         } catch (ex) {
           if (!this.showedDetectBarSizeWarning) {
             this.showedDetectBarSizeWarning = true;
@@ -7888,34 +8114,72 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
           }
         }
       };
-      this.scheduleBarSizeDetectionCallback = async (horizontalPercentage, verticalPercentage, subtitles) => {
+      this.scheduleBarSizeDetectionCallback = async (horizontalPercentage, verticalPercentage, subtitles, greenEdges) => {
         if (!this.settings.autoCrop || !this.settings.enabled || this.videoElem.seeking) return;
-        const crop = (horizontalPercentage ?? this.settings.horizontalBarsClipPercentage) / 100;
-        const captions = subtitles.map(strip => strip.caption).filter(Boolean);
-        const captionDepth = mask => mask.bottom ? 1 - mask.y : mask.y + mask.h / mask.height;
-        const partiallyClipped = captions.some(mask => captionDepth(mask) - mask.h / mask.height < crop && captionDepth(mask) > crop + 1e-6);
-        const hasProtected = crop > 0 && (partiallyClipped || subtitles.some(strip => strip.protectedContent));
-        if (hasProtected) {
-          this.protectedContentStreak = (this.protectedContentStreak ?? 0) + 1;
-          if (this.protectedContentStreak >= 2) {
-            this.keepHorizontalBars = true;
-          }
-        } else if (horizontalPercentage !== undefined) {
+        const edgeChanged = greenEdges === null || greenEdges === void 0 ? void 0 : greenEdges.some((v, i) => {
+          var _this$greenEdges;
+          return v !== (((_this$greenEdges = this.greenEdges) === null || _this$greenEdges === void 0 ? void 0 : _this$greenEdges[i]) || 0);
+        });
+        if (greenEdges) this.greenEdges = greenEdges;
+        const previous = this.detectedHorizontal ?? this.settings.horizontalBarsClipPercentage;
+        const percentage = horizontalPercentage ?? previous;
+        this.detectedHorizontal = percentage;
+        const crop = percentage / 100;
+        const time = this.videoElem.currentTime;
+        if (percentage !== previous) {
+          var _this$barDetection$cl, _this$barDetection;
+          (_this$barDetection$cl = (_this$barDetection = this.barDetection).clearCaptions) === null || _this$barDetection$cl === void 0 ? void 0 : _this$barDetection$cl.call(_this$barDetection);
+          this.lastCaptionAt = undefined;
+          this.cleanStripSince = undefined;
+          this.burnedCaptionMasks = [];
+          this.keepHorizontalBars = false;
           this.protectedContentStreak = 0;
         }
-        const masks = this.keepHorizontalBars || partiallyClipped ? [] : captions.filter(mask => captionDepth(mask) <= crop + 1e-6);
-        const scalingChanged = masks.length > 0 && !this.hasBurnedCaptions;
-        this.hasBurnedCaptions ||= masks.length > 0;
-        this.burnedCaptionMasks = masks;
-        const horizontalBarChanged = (this.keepHorizontalBars || horizontalPercentage !== undefined) && this.setHorizontalBars(this.keepHorizontalBars ? 0 : horizontalPercentage);
+        const hadCaptions = this.hasBurnedCaptions;
+        if (subtitles && crop) {
+          const captions = subtitles.map(strip => strip.caption).filter(Boolean);
+          const depth = mask => mask.bottom ? 1 - mask.y : mask.y + mask.h / mask.height;
+          const unsafe = subtitles.some(s => s.protectedContent) || captions.some(mask => depth(mask) - mask.h / mask.height < crop && depth(mask) > crop + 1e-6);
+          if (unsafe) {
+            this.cleanStripSince = undefined;
+            this.protectedContentStreak++;
+            if (this.protectedContentStreak >= 2 || this.videoElem.paused) {
+              this.keepHorizontalBars = true;
+            }
+          } else {
+            this.protectedContentStreak = 0;
+            if (this.keepHorizontalBars) {
+              this.cleanStripSince ??= time;
+              if (time - this.cleanStripSince >= 0.7 || this.videoElem.paused) {
+                this.keepHorizontalBars = false;
+              }
+            }
+          }
+          const masks = captions.filter(mask => depth(mask) <= crop + 1e-6);
+          if (this.keepHorizontalBars) {
+            this.burnedCaptionMasks = [];
+            this.lastCaptionAt = undefined;
+          } else if (masks.length) {
+            this.burnedCaptionMasks = masks;
+            this.hasBurnedCaptions = true;
+            this.lastCaptionAt = time;
+          } else if (this.videoElem.paused || this.lastCaptionAt == null || Math.abs(time - this.lastCaptionAt) >= 0.14) {
+            this.burnedCaptionMasks = [];
+          }
+        }
+        const horizontalBarChanged = this.setHorizontalBars(this.keepHorizontalBars ? 0 : percentage);
         const verticalBarChanged = verticalPercentage !== undefined && this.setVerticalBars(verticalPercentage);
-        if (!horizontalBarChanged && !verticalBarChanged && !scalingChanged) {
+        if (crop && percentage !== previous && this.videoElem.paused) {
+          this.barDetection.detectCaptions(this.videoElem, percentage, this.onCropSample);
+        }
+        if (!horizontalBarChanged && !verticalBarChanged && !edgeChanged && hadCaptions === this.hasBurnedCaptions) {
           this.renderBurnedCaptions();
           return;
         }
         this.sizesChanged = true;
         await this.optionalFrame();
       };
+      this.onCropSample = wrapErrorHandler(this.scheduleBarSizeDetectionCallback);
       this.start = async (initial = false) => {
         if (!this.isOnVideoPage || !this.settings.enabled || this.pendingStart) return;
         await this.updateHdr();
@@ -8219,6 +8483,7 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
       document.head.appendChild(this.styleElem);
     }
     initVideoListeners() {
+      if (this.videoElem.readyState >= 2) this.lastVideoElemSrc = this.videoElem.src;
       this.videoListeners = this.videoListeners || {
         seeked: async () => {
           var _this$projectorBuffer, _this$projectorBuffer2;
@@ -8235,8 +8500,13 @@ ${t('另一個可能的解決方法是關閉「品質與效能 > WebGL 渲染器
           this.lastUpdateStatsTime = performance.now();
           this.barDetection.cancel();
           this.burnedCaptionMasks = [];
+          this.lastCaptionAt = undefined;
+          this.cleanStripSince = undefined;
           this.protectedContentStreak = 0;
           if (this.burnedCaptionLayer) this.burnedCaptionLayer.hidden = true;
+          if (this.settings.autoCrop && !this.isHidden && this.getImageDataAllowed) {
+            this.barDetection.detectCaptions(this.videoElem, this.detectedHorizontal, this.onCropSample);
+          }
           this.buffersCleared = true;
           if (this.settings.webGL && (this.settings.frameFading || this.settings.frameBlending)) {
             this.projector.drawTextureSize = {
@@ -8644,8 +8914,12 @@ Video ready state: ${readyStateToString(videoElem === null || videoElem === void
       };
     }
     async resetAutoCrop(draw = true) {
-      var _this$barDetection;
-      (_this$barDetection = this.barDetection) === null || _this$barDetection === void 0 ? void 0 : _this$barDetection.reset();
+      var _this$barDetection2;
+      (_this$barDetection2 = this.barDetection) === null || _this$barDetection2 === void 0 ? void 0 : _this$barDetection2.reset();
+      this.greenEdges = undefined;
+      this.detectedHorizontal = undefined;
+      this.lastCaptionAt = undefined;
+      this.cleanStripSince = undefined;
       this.burnedCaptionMasks = [];
       this.keepHorizontalBars = false;
       this.protectedContentStreak = 0;
@@ -8790,11 +9064,11 @@ Video ready state: ${readyStateToString(videoElem === null || videoElem === void
       }
     }
     async updateSizes() {
-      var _this$p, _this$p2;
+      var _this$greenEdges2, _this$p, _this$p2;
       await this.updateView();
       this.videoObjectFit = getComputedStyle(this.videoElem).objectFit;
       this.updateVideoScale();
-      const noClipOrScale = this.settings.horizontalBarsClipPercentage == 0 && this.settings.verticalBarsClipPercentage == 0 && this.videoScale == 100;
+      const noClipOrScale = this.settings.horizontalBarsClipPercentage == 0 && this.settings.verticalBarsClipPercentage == 0 && this.videoScale == 100 && !((_this$greenEdges2 = this.greenEdges) !== null && _this$greenEdges2 !== void 0 && _this$greenEdges2.some(Boolean));
       const notVisible = !this.settings.enabled || !this.videoContainerElem || !this.videoPlayerElem || !this.isInEnabledView();
       if (notVisible || noClipOrScale) {
         this.resetVideoParentElemStyle();
@@ -8809,9 +9083,14 @@ Video ready state: ${readyStateToString(videoElem === null || videoElem === void
       this.shouldStyleVideoParentElem = this.isOnVideoPage && !this.isVideoHiddenOnWatchPage && !this.videoElem.ended && !noClipOrScale;
       if (this.shouldStyleVideoParentElem) {
         const content = this.getVideoContentRect();
-        const clipX = Math.max(0, Math.round((content.x + content.width * this.barsClip[0]) * 100) / 100);
-        const clipY = Math.max(0, Math.round((content.y + content.height * this.barsClip[1]) * 100) / 100);
-        setStyleProperty(this.videoContainerElem, '--ytal-video-clip-path', `inset(${clipY}px ${clipX}px)`);
+        const [top, right, bottom, left] = this.greenEdges ?? [0, 0, 0, 0];
+        const inset = (offset, dimension, crop, padding) => {
+          const value = padding > crop ? Math.ceil(offset + dimension * padding) : Math.round((offset + dimension * crop) * 100) / 100;
+          return Math.max(0, value) + 'px';
+        };
+        const clipX = padding => inset(content.x, content.width, this.barsClip[0], padding);
+        const clipY = padding => inset(content.y, content.height, this.barsClip[1], padding);
+        setStyleProperty(this.videoContainerElem, '--ytal-video-clip-path', 'inset(' + [clipY(top), clipX(right), clipY(bottom), clipX(left)].join(' ') + ')');
         setStyleProperty(this.videoContainerElem, '--ytal-video-scale', `${this.videoScale / 100}`);
       } else {
         this.resetVideoParentElemStyle();
@@ -9114,7 +9393,8 @@ Video ready state: ${readyStateToString(videoElem === null || videoElem === void
           y: Math.max(minScale.y, scaleY)
         });
       }
-      this.projector.rescale(scales, lastScale, projectorSize, this.barsClip, this.settings);
+      const [top, right, bottom, left] = this.greenEdges ?? [0, 0, 0, 0];
+      this.projector.rescale(scales, lastScale, projectorSize, [Math.max(this.barsClip[0], left, right), Math.max(this.barsClip[1], top, bottom)], this.settings);
     }
     updateSizesChanged(checkPosition) {
       if (this.updatedSizesChanged) {
