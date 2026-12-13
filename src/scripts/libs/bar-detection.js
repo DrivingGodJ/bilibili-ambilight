@@ -58,6 +58,7 @@ const workerCode = function () {
   let catchedWorkerCreationError = false;
   let canvas;
   let canvasIsCreatedInWorker = false;
+  let captionCtx;
   let ctx;
   let globalRunId = 0;
   let globalXOffsetIndex = 0;
@@ -357,6 +358,7 @@ const workerCode = function () {
     const barRatio = new Float32Array(scanLimit + 1);
     const wingBarRatio = new Float32Array(scanLimit + 1);
     const edgeStep = new Float32Array(scanLimit + 1);
+    const darkNeutral = new Uint8Array(scanLimit + 1);
 
     let wingTotal = 0;
     for (let i = 0; i < profileSampleCount; i++) {
@@ -380,6 +382,8 @@ const workerCode = function () {
         const r = profilePixel[0];
         const g = profilePixel[1];
         const b = profilePixel[2];
+        const peak = Math.max(r, g, b);
+        if (peak <= 38 && peak - Math.min(r, g, b) <= 8) darkNeutral[k]++;
         const rgbOff = i * 3;
         rgbRow[rgbOff] = r;
         rgbRow[rgbOff + 1] = g;
@@ -432,7 +436,7 @@ const workerCode = function () {
       }
     }
 
-    return { barRatio, wingBarRatio, edgeStep };
+    return { barRatio, wingBarRatio, edgeStep, darkNeutral };
   }
 
   function detectSideBoundary(profile, maxDepth, maxY) {
@@ -737,89 +741,167 @@ const workerCode = function () {
     return edges;
   }
 
-  const inspectBorder = (depth, end, barColor = [0, 0, 0]) => {
-    const { data, width, height } = image.imageData;
-    const [barR, barG, barB] = barColor;
-    let lo = width,
-      hi = -1,
-      near = height,
-      far = -1,
-      count = 0,
-      bright = 0;
+  // Some decoders expose zero-filled YUV padding as a thin saturated green
+  // strip. Require a nearly full-length run from the very outside in.
+  // Keep the four sides independent, even when there are no black bars.
+  function greenPadding(frame) {
+    const { width, height, data } = frame;
+    const scan = (vertical, end) => {
+      const size = vertical ? width : height;
+      const span = vertical ? height : width;
+      const limit = Math.floor(size * 0.018);
+      for (let k = 0; k <= limit; k++) {
+        const pos = end ? size - 1 - k : k;
+        let matches = 0;
+        for (let j = 0; j < 64; j++) {
+          const along = Math.floor(((j + 0.5) * span) / 64);
+          const i = (vertical ? along * width + pos : pos * width + along) * 4;
+          // Missing chroma can leave the underlying luma intact. Green
+          // varies with the scene while red and blue remain pinned to zero.
+          if (data[i] <= 14 && data[i + 2] <= 14 && data[i + 1] >= 75) matches++;
+        }
+        if (matches < 61) {
+          // Require an abrupt end. Allow half a probe pixel for resampling.
+          return k && matches < 16 ? (k + 0.5) / size : 0;
+        }
+      }
+      return 0;
+    };
+    return [scan(false, false), scan(true, true), scan(false, true), scan(true, false)];
+  }
+
+  // The frame is either the 512px bar probe or just the two packed strips.
+  // Coordinates in the returned mask always refer to the full decoded frame.
+  function inspectBorder(frame, depth, end, barColor, fullHeight = frame.height) {
+    const { data, width, height } = frame;
+    const [r, g, b] = barColor;
+    const offset = (x, k) => ((end ? height - 1 - k : k) * width + x) * 4;
+    const ink = (i) => Math.max(data[i] - r, data[i + 1] - g, data[i + 2] - b);
+    const minPixels = Math.max(2, Math.round(width * 0.002));
+    const bands = [];
+    let band;
+    // Group adjacent ink rows before looking at horizontal extent. A logo,
+    // codec ringing or a stray bright dot must not enlarge the text box.
     for (let k = 0; k < depth; k++) {
-      for (let along = 0; along < width; along++) {
-        const i = ((end ? height - 1 - k : k) * width + along) * 4;
-        const dr = Math.max(0, data[i] - barR);
-        const dg = Math.max(0, data[i + 1] - barG);
-        const db = Math.max(0, data[i + 2] - barB);
-        const excess = Math.max(dr, dg, db);
-        // At the confirmed edge, one blended codec/resampling row can be visible.
-        // Only elide its dim pixels; do not discard character strokes there.
-        if (data[i + 3] === 255 && excess < (k === depth - 1 ? 46 : 24))
-          continue;
-        lo = Math.min(lo, along);
-        hi = Math.max(hi, along);
-        near = Math.min(near, k);
-        far = Math.max(far, k);
-        count++;
-        if (excess >= 64) bright++;
+      let lit = 0;
+      for (let i = offset(0, k), stop = i + width * 4; i < stop; i += 4) {
+        if (ink(i) >= 32) lit++;
+      }
+      if (lit < minPixels || lit > width * 0.85) continue;
+      if (!band || k - band.far > 2) {
+        band = { near: k, far: k };
+        bands.push(band);
+      }
+      band.far = k;
+    }
+
+    const lines = [];
+    const gap = Math.round(width * 0.055);
+    for (const { near, far } of bands) {
+      const h = far - near + 1;
+      if (h < Math.max(3, fullHeight * 0.006)) continue;
+      const groups = [];
+      let group;
+      for (let x = 0; x < width; x++) {
+        let count = 0, bright = 0;
+        for (let k = near; k <= far; k++) {
+          const value = ink(offset(x, k));
+          if (value >= 32) count++;
+          if (value >= 54) bright++;
+        }
+        if (!count) continue;
+        if (!group || x - group.hi > gap) {
+          group = { lo: x, hi: x, count: 0, bright: 0 };
+          groups.push(group);
+        }
+        group.hi = x;
+        group.count += count;
+        group.bright += bright;
+      }
+      // Widely separated labels and dividers along the top are chapter
+      // navigation, not a centered line. Ignore its moving grey progress fill.
+      if (!end) {
+        const middle = (near + far) >> 1;
+        const track = ink(offset(0, middle));
+        if (groups.length >= 3 || (track >= 22 && track <= 40)) continue;
+      }
+      for (const { lo, hi, count, bright } of groups) {
+        const w = hi - lo + 1;
+        const center = (lo + hi + 1) / (2 * width);
+        const density = count / (w * h);
+        if (
+          center < 0.29 || center > 0.71 ||
+          w < Math.max(3, h * 0.32) || w > width * 0.96 ||
+          bright < Math.max(6, count * 0.18) ||
+          density < 0.035 || density > 0.88
+        ) continue;
+        // A line touching the picture may straddle the cut. Never extract
+        // just the bottom half or silently treat it as an empty strip.
+        if (far >= depth - 1 || h > depth * 0.94) return { protectedContent: true };
+        lines.push({ near, far, lo, hi });
       }
     }
-    if (!count) return {};
-    const w = hi - lo + 1,
-      h = far - near + 1;
-    const cornerLogo =
-      !end && h <= depth * 0.8 && (hi < width * 0.27 || lo >= width * 0.73);
-    if (cornerLogo && count <= width * depth * 0.15) return {};
+    if (!lines.length) return {};
 
-    // Separate bright glyphs from an already detected black strip.
-    const center = (lo + hi) / (2 * width);
-    if (
-      bright < 16 ||
-      bright < count * 0.35 ||
-      h < 4 ||
-      w < h * 1.15 ||
-      count > width * depth * 0.28 ||
-      count > w * h * 0.9 ||
-      center < 0.3 ||
-      center > 0.7 ||
-      lo < width * 0.07 ||
-      hi > width * 0.93
-    ) {
-      return {};
-    }
-    if (far >= depth - 1 || h > depth * 0.9) return { protectedContent: true };
-
-    const yStart = end ? height - 1 - far : near;
+    const lo = Math.min(...lines.map((line) => line.lo));
+    const hi = Math.max(...lines.map((line) => line.hi));
+    const near = lines[0].near;
+    const far = lines[lines.length - 1].far;
+    const w = hi - lo + 1, h = far - near + 1;
     const pixels = new Uint8ClampedArray(w * h * 4);
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const src = ((yStart + y) * width + lo + x) * 4;
-        const dr = Math.max(0, data[src] - barR);
-        const dg = Math.max(0, data[src + 1] - barG);
-        const db = Math.max(0, data[src + 2] - barB);
-        const alpha = Math.max(dr, dg, db);
-        if (alpha < 24) continue;
-        const dst = (y * w + x) * 4;
-        pixels[dst + 0] = Math.round((dr * 255) / alpha);
-        pixels[dst + 1] = Math.round((dg * 255) / alpha);
-        pixels[dst + 2] = Math.round((db * 255) / alpha);
-        pixels[dst + 3] = alpha;
+    for (const line of lines) {
+      for (let k = line.near; k <= line.far; k++) {
+        for (let x = line.lo; x <= line.hi; x++) {
+          const i = offset(x, k);
+          const alpha = ink(i);
+          if (alpha < 24) continue;
+          const dst = ((end ? far - k : k - near) * w + x - lo) * 4;
+          pixels[dst] = ((data[i] - r) * 255) / alpha;
+          pixels[dst + 1] = ((data[i + 1] - g) * 255) / alpha;
+          pixels[dst + 2] = ((data[i + 2] - b) * 255) / alpha;
+          pixels[dst + 3] = alpha;
+        }
       }
     }
     return {
       caption: {
         x: lo / width,
-        y: yStart / height,
-        w,
-        h,
-        width,
-        height,
-        pixels,
-        bottom: end,
+        y: (end ? fullHeight - 1 - far : near) / fullHeight,
+        w, h, width, height: fullHeight, pixels, bottom: end,
       },
     };
-  };
+  }
+
+  // Subtitles and chapter indicators sit *between* clean rows of matte.
+  // Ignore those isolated runs for geometry only. Still require the usual
+  // coherent transition into a picture and matching opposite boundary.
+  function excludeOverlays(profile, end, color, maxDepth) {
+    const { barRatio, wingBarRatio, darkNeutral } = profile;
+    let start = 0;
+    for (let k = 3; k < maxDepth - 2; k++) {
+      if (!start) {
+        if (barRatio[k] < 0.96 && barRatio[k - 1] >= 0.96) start = k;
+        continue;
+      }
+      if (k - start > image.height * 0.085) break;
+      if (Math.min(barRatio[k], barRatio[k + 1], barRatio[k + 2]) < 0.96) continue;
+      if (k - start >= 3) {
+        // A chapter progress bar can span almost the entire upper matte.
+        const chapter = !end && darkNeutral.subarray(start, k).every(
+          (count) => count >= profileSampleCount * 0.65
+        );
+        if (!chapter) {
+          const { caption } = inspectBorder(image.imageData, k + 2, end, color);
+          if (!caption) break;
+          const lastInk = Math.round((end ? 1 - caption.y : caption.y + caption.h / image.height) * image.height);
+          if (lastInk < k - 2) break;
+        }
+        barRatio.fill(1, start, k);
+        wingBarRatio.fill(1, start, k);
+      }
+      start = 0;
+    }
+  }
 
   const workerDetectBarSizeLinesX = new Uint16Array(scanlinesAmount);
   const profileSampleX = new Uint16Array(profileSampleCount);
@@ -921,6 +1003,10 @@ const workerCode = function () {
         scanLimit
       );
 
+      if (yAxis === 'height') {
+        excludeOverlays(profileA, false, color, maxDepth);
+        excludeOverlays(profileB, true, color, maxDepth);
+      }
       const sideA = detectSideBoundary(profileA, maxDepth, maxY);
       const sideB = detectSideBoundary(profileB, maxDepth, maxY);
 
@@ -1083,6 +1169,31 @@ const workerCode = function () {
       }
 
       const id = e.data.id;
+      if (e.data.type === 'captions') {
+        const { bitmap, frame, depth, fullHeight, color } = e.data;
+        try {
+          let pixels = frame;
+          if (bitmap) {
+            if (captionCtx?.canvas.width !== bitmap.width ||
+                captionCtx?.canvas.height !== bitmap.height) {
+              captionCtx = new OffscreenCanvas(bitmap.width, bitmap.height)
+                .getContext('2d', { willReadFrequently: true });
+            }
+            captionCtx.drawImage(bitmap, 0, 0);
+            pixels = captionCtx.getImageData(0, 0, bitmap.width, bitmap.height);
+          }
+          const strips = [false, true].map((end) =>
+            inspectBorder(pixels, depth, end, color, fullHeight)
+          );
+          const buffers = strips.filter((s) => s.caption).map((s) => s.caption.pixels.buffer);
+          this.postMessage({ type: 'captions', id, strips }, buffers);
+        } catch (error) {
+          this.postMessage({ type: 'captions', id, error });
+        } finally {
+          bitmap?.close();
+        }
+        return;
+      }
       globalRunId = id;
 
       try {
@@ -1091,6 +1202,7 @@ const workerCode = function () {
           return;
         }
         if (e.data.type === 'clear') {
+          captionCtx = undefined;
           globalXOffsetIndex = 0;
           if (
             canvas &&
@@ -1176,40 +1288,26 @@ const workerCode = function () {
           return;
         }
 
+        // The first crop needs a mask immediately. Once locked, the fast
+        // strip pass tracks subtitles even when a dark frame has no edges.
         const subtitleStrips = [];
-        if (horizontalBarSizeInfo && !horizontalBarSizeInfo.isDarkFrame) {
-          const depth = Math.ceil(
-            (Math.max(
-              horizontalBarSizeInfo.percentage || 0,
-              currentHorizontalPercentage || 0
-            ) *
-              image.height) /
-              100
-          );
-          if (depth >= 7) {
-            for (const [end, edges] of [
-              [false, horizontalBarSizeInfo.topEdges],
-              [true, horizontalBarSizeInfo.bottomEdges],
-            ]) {
-              const validRows = Array.from(edges || [])
-                .filter((edge) => !edge.deviates)
-                .map((edge) => edge.yIndex - Number(end))
-                .sort((a, b) => a - b);
-              const pictureRow = validRows[Math.floor(validRows.length / 2)];
-              // Leave a few samples for codec ringing along the picture boundary.
-              const stripDepth = Math.min(depth, pictureRow - 3);
-              if (stripDepth >= 7) {
-                subtitleStrips.push(
-                  inspectBorder(stripDepth, end, horizontalBarSizeInfo.color)
-                );
-              }
-            }
+        const depth = Math.floor(
+          ((horizontalBarSizeInfo?.percentage || currentHorizontalPercentage || 0) *
+            image.height) / 100
+        );
+        if (depth >= 7 && horizontalBarSizeInfo &&
+            horizontalBarSizeInfo.percentage !== currentHorizontalPercentage) {
+          for (const end of [false, true]) {
+            subtitleStrips.push(inspectBorder(
+              image.imageData, depth - 1, end, horizontalBarSizeInfo.color
+            ));
           }
         }
 
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         this.postMessage({
           id,
+          greenEdges: greenPadding(image.imageData),
           horizontalBarSizeInfo,
           verticalBarSizeInfo,
           subtitleStrips,
@@ -1261,10 +1359,12 @@ export default class BarDetection {
       vertical: undefined,
     };
     this.changes = [];
-    this.hadSubtitles = false;
+    this.captionCanvas = undefined;
+    this.captionContext = undefined;
   };
 
   clear = () => {
+    this.clearCaptions();
     this.runId++; // invalidate current worker processes
     if (this.worker) {
       this.worker.postMessage({
@@ -1281,6 +1381,7 @@ export default class BarDetection {
   };
 
   cancel = () => {
+    this.clearCaptions();
     this.runId++; // invalidate current worker processes
     if (this.worker) {
       this.worker.postMessage({
@@ -1295,6 +1396,72 @@ export default class BarDetection {
       this.timeout = undefined;
     }
   };
+
+  captionId = 0;
+
+  clearCaptions() {
+    this.pendingCaption = undefined;
+    this.lastCaptionTime = undefined;
+  }
+
+  // Sample only the two strips of the decoded video. This is deliberately
+  // independent of the 800-1200ms geometry throttle and the blurred projector.
+  detectCaptions(video, percentage, callback) {
+    if (!this.worker || !percentage || !video.videoWidth || !video.videoHeight ||
+        video.seeking || video.readyState < 2) return;
+    const time = video.currentTime;
+    // A final paused frame supersedes in-flight results from playback.
+    if (this.pendingCaption && (!video.paused || this.pendingCaption.time === time)) return;
+    if (time === this.lastCaptionTime ||
+        (!video.paused && Math.abs(time - this.lastCaptionTime) < 0.075)) return;
+
+    const scale = Math.min(1, 1440 / video.videoWidth, 900 / video.videoHeight);
+    const width = Math.round(video.videoWidth * scale);
+    const fullHeight = Math.round(video.videoHeight * scale);
+    // Stay just inside the cut to avoid a row of resampled picture pixels.
+    const depth = Math.floor(fullHeight * percentage / 100) - 1;
+    if (depth < 4) return;
+    if (this.captionCanvas?.width !== width || this.captionCanvas.height !== depth * 2) {
+      this.captionCanvas = new SafeOffscreenCanvas(width, depth * 2);
+      this.captionContext = this.captionCanvas.getContext('2d', {
+        willReadFrequently: !!this.worker.isFallbackWorker,
+      });
+    }
+    const ctx = this.captionContext;
+    const srcDepth = depth * video.videoHeight / fullHeight;
+    ctx.drawImage(video, 0, 0, video.videoWidth, srcDepth, 0, 0, width, depth);
+    ctx.drawImage(video, 0, video.videoHeight - srcDepth, video.videoWidth, srcDepth,
+      0, depth, width, depth);
+    const bitmap = this.worker.isFallbackWorker
+      ? undefined
+      : this.captionCanvas.transferToImageBitmap?.();
+    const frame = bitmap ? undefined : ctx.getImageData(0, 0, width, depth * 2);
+    const id = ++this.captionId;
+    this.lastCaptionTime = time;
+    this.pendingCaption = { id, callback, video, time };
+    try {
+      this.worker.postMessage({
+        type: 'captions', id, bitmap, frame, depth, fullHeight,
+        color: this.current.horizontal?.color ?? [0, 0, 0],
+      }, bitmap ? [bitmap] : undefined);
+    } catch (error) {
+      this.clearCaptions();
+      bitmap?.close();
+      throw error;
+    }
+  }
+
+  receiveCaptions({ id, strips, error }) {
+    const pending = this.pendingCaption;
+    if (!pending || id !== pending.id) return;
+    this.pendingCaption = undefined;
+    if (error) {
+      ErrorReporter.captureException(error);
+      return;
+    }
+    if (pending.video.seeking || Math.abs(pending.video.currentTime - pending.time) > 0.3) return;
+    pending.callback(undefined, undefined, strips);
+  }
 
   detect = async (
     buffer,
@@ -1323,6 +1490,7 @@ export default class BarDetection {
       this.worker = await workerFromCode(workerCode);
       const stack = new Error().stack;
       this.worker.onmessage = (e) => {
+        if (e.data.type === 'captions') return this.receiveCaptions(e.data);
         if (this.onWorkerMessageListener) {
           return this.onWorkerMessageListener(e);
         }
@@ -1336,6 +1504,7 @@ export default class BarDetection {
         }
       };
       this.worker.onerror = (err) => {
+        this.clearCaptions();
         if (!(err instanceof Error)) {
           const details = err;
           err = new Error(
@@ -1609,7 +1778,8 @@ export default class BarDetection {
           this.onWorkerRejectListener = (err) => reject(err);
           this.onWorkerMessageListener = async (e) => {
             try {
-              if (e.data.id !== this.runId) {
+              if (e.data.id !== runId) return;
+              if (runId !== this.runId || this.ambientlight.videoElem.seeking) {
                 resolve();
                 return;
               }
@@ -1660,7 +1830,7 @@ export default class BarDetection {
                 verticalPercentage ?? currentVerticalPercentage ?? 0
               );
 
-              if (e.data.id !== this.runId) {
+              if (runId !== this.runId || this.ambientlight.videoElem.seeking) {
                 resolve();
                 return;
               }
@@ -1713,12 +1883,17 @@ export default class BarDetection {
                 };
               }
 
-              const subtitles = e.data.subtitleStrips;
-              const hasSubtitles = subtitles.some((strip) => strip.caption || strip.protectedContent);
-              if (barsChanged || hasSubtitles || this.hadSubtitles) {
-                callback(horizontalPercentage, verticalPercentage, subtitles);
+              const greenEdges = e.data.greenEdges;
+              const edgeChanged = greenEdges.some(
+                (edge, i) => edge !== (this.ambientlight.greenEdges?.[i] || 0)
+              );
+              if (barsChanged || edgeChanged) {
+                callback(horizontalPercentage, verticalPercentage,
+                  horizontalPercentage !== undefined &&
+                    horizontalPercentage !== currentHorizontalPercentage
+                    ? e.data.subtitleStrips : undefined,
+                  greenEdges);
               }
-              this.hadSubtitles = hasSubtitles;
 
               resolve();
             } catch (ex) {

@@ -424,6 +424,10 @@ export default class Ambientlight {
   };
 
   initVideoListeners() {
+    // A userscript can attach after loadeddata. Do not mistake the first
+    // seek on an already playing video for a new source and drop the lock.
+    if (this.videoElem.readyState >= 2) this.lastVideoElemSrc = this.videoElem.src;
+
     ////// PLAYER FLOW
     //
     // LEGEND
@@ -470,8 +474,14 @@ export default class Ambientlight {
 
         this.barDetection.cancel();
         this.burnedCaptionMasks = [];
+        this.lastCaptionAt = undefined;
+        this.cleanStripSince = undefined;
         this.protectedContentStreak = 0;
         if (this.burnedCaptionLayer) this.burnedCaptionLayer.hidden = true;
+        if (this.settings.autoCrop && !this.isHidden && this.getImageDataAllowed) {
+          this.barDetection.detectCaptions(this.videoElem, this.detectedHorizontal,
+            this.onCropSample);
+        }
 
         // Prevent any old frames from being drawn
         this.buffersCleared = true;
@@ -1297,6 +1307,10 @@ Video ready state: ${readyStateToString(videoElem?.readyState)}`);
 
   async resetAutoCrop(draw = true) {
     this.barDetection?.reset();
+    this.greenEdges = undefined;
+    this.detectedHorizontal = undefined;
+    this.lastCaptionAt = undefined;
+    this.cleanStripSince = undefined;
     this.burnedCaptionMasks = [];
     this.keepHorizontalBars = false;
     this.protectedContentStreak = 0;
@@ -1552,7 +1566,8 @@ Video ready state: ${readyStateToString(videoElem?.readyState)}`);
     const noClipOrScale =
       this.settings.horizontalBarsClipPercentage == 0 &&
       this.settings.verticalBarsClipPercentage == 0 &&
-      this.videoScale == 100;
+      this.videoScale == 100 &&
+      !this.greenEdges?.some(Boolean);
 
     const notVisible =
       !this.settings.enabled ||
@@ -1582,18 +1597,21 @@ Video ready state: ${readyStateToString(videoElem?.readyState)}`);
       // Hide the removed bars with a clip-path and scale the video with the scale property.
       // Both properties are independent of the transform that Bilibili uses to mirror the video.
       const content = this.getVideoContentRect();
-      const clipX = Math.max(
-        0,
-        Math.round((content.x + content.width * this.barsClip[0]) * 100) / 100
-      );
-      const clipY = Math.max(
-        0,
-        Math.round((content.y + content.height * this.barsClip[1]) * 100) / 100
-      );
+      const [top, right, bottom, left] = this.greenEdges ?? [0, 0, 0, 0];
+      const inset = (offset, dimension, crop, padding) => {
+        // Fractional clip paths can leave a one-pixel green seam on a
+        // downscaled video. Round inward only on the affected edge.
+        const value = padding > crop
+          ? Math.ceil(offset + dimension * padding)
+          : Math.round((offset + dimension * crop) * 100) / 100;
+        return Math.max(0, value) + 'px';
+      };
+      const clipX = (padding) => inset(content.x, content.width, this.barsClip[0], padding);
+      const clipY = (padding) => inset(content.y, content.height, this.barsClip[1], padding);
       setStyleProperty(
         this.videoContainerElem,
         '--ytal-video-clip-path',
-        `inset(${clipY}px ${clipX}px)`
+        'inset(' + [clipY(top), clipX(right), clipY(bottom), clipX(left)].join(' ') + ')'
       );
       setStyleProperty(
         this.videoContainerElem,
@@ -2164,11 +2182,14 @@ Video ready state: ${readyStateToString(videoElem?.readyState)}`);
       });
     }
 
+    // Projectors sample symmetrically. Inset the light source only, without
+    // scaling the video or cutting the opposite side of the visible frame.
+    const [top, right, bottom, left] = this.greenEdges ?? [0, 0, 0, 0];
     this.projector.rescale(
       scales,
       lastScale,
       projectorSize,
-      this.barsClip,
+      [Math.max(this.barsClip[0], left, right), Math.max(this.barsClip[1], top, bottom)],
       this.settings
     );
   }
@@ -3039,6 +3060,9 @@ Video ready state: ${readyStateToString(videoElem?.readyState)}`);
           this.videoElem.seeking || this.videoElem.readyState < 2 ||
           this.videoElem.ended || this.isHidden || !this.getImageDataAllowed) return;
 
+      const callback = this.onCropSample;
+      const horizontal = this.detectedHorizontal ?? this.settings.horizontalBarsClipPercentage;
+      this.barDetection.detectCaptions(this.videoElem, horizontal, callback);
       await this.barDetection.detect(
         this.shouldDrawDirectlyFromVideoElem() ||
           !this.projectorBuffer ||
@@ -3050,7 +3074,7 @@ Video ready state: ${readyStateToString(videoElem?.readyState)}`);
         this.settings.detectColoredHorizontalBarSizeEnabled,
         this.settings.detectHorizontalBarSizeOffsetPercentage,
         this.settings.detectHorizontalBarSizeEnabled,
-        this.settings.horizontalBarsClipPercentage,
+        horizontal,
         this.settings.detectVerticalBarSizeEnabled,
         this.settings.verticalBarsClipPercentage,
         this.p ? this.p.h / this.p.w : 1,
@@ -3058,7 +3082,7 @@ Video ready state: ${readyStateToString(videoElem?.readyState)}`);
         this.settings.barSizeDetectionAverageHistorySize || 1,
         this.settings.barSizeDetectionAllowedElementsPercentage || 20,
         this.settings.barSizeDetectionAllowedUnevenBarsPercentage || 20,
-        wrapErrorHandler(this.scheduleBarSizeDetectionCallback)
+        callback
       );
     } catch (ex) {
       if (!this.showedDetectBarSizeWarning) {
@@ -3071,43 +3095,75 @@ Video ready state: ${readyStateToString(videoElem?.readyState)}`);
   scheduleBarSizeDetectionCallback = async (
     horizontalPercentage,
     verticalPercentage,
-    subtitles
+    subtitles,
+    greenEdges
   ) => {
     if (!this.settings.autoCrop || !this.settings.enabled || this.videoElem.seeking) return;
 
-    const crop = (horizontalPercentage ?? this.settings.horizontalBarsClipPercentage) / 100;
-    const captions = subtitles.map((strip) => strip.caption).filter(Boolean);
-    const captionDepth = (mask) => mask.bottom ? 1 - mask.y : mask.y + mask.h / mask.height;
-    // Preserve the upstream crop history. Once a strip cannot be separated,
-    // keep the horizontal bars for this video instead of toggling on each line.
-    const partiallyClipped = captions.some((mask) =>
-      captionDepth(mask) - mask.h / mask.height < crop && captionDepth(mask) > crop + 1e-6
-    );
-    const hasProtected =
-      crop > 0 &&
-      (partiallyClipped || subtitles.some((strip) => strip.protectedContent));
-    if (hasProtected) {
-      this.protectedContentStreak = (this.protectedContentStreak ?? 0) + 1;
-      if (this.protectedContentStreak >= 2) {
-        this.keepHorizontalBars = true;
-      }
-    } else if (horizontalPercentage !== undefined) {
+    const edgeChanged = greenEdges?.some((v, i) => v !== (this.greenEdges?.[i] || 0));
+    if (greenEdges) this.greenEdges = greenEdges;
+    const previous = this.detectedHorizontal ?? this.settings.horizontalBarsClipPercentage;
+    const percentage = horizontalPercentage ?? previous;
+    this.detectedHorizontal = percentage;
+    const crop = percentage / 100;
+    const time = this.videoElem.currentTime;
+    if (percentage !== previous) {
+      this.barDetection.clearCaptions?.();
+      this.lastCaptionAt = undefined;
+      this.cleanStripSince = undefined;
+      this.burnedCaptionMasks = [];
+      this.keepHorizontalBars = false;
       this.protectedContentStreak = 0;
     }
-    const masks =
-      this.keepHorizontalBars || partiallyClipped
-        ? []
-        : captions.filter((mask) => captionDepth(mask) <= crop + 1e-6);
-    const scalingChanged = masks.length > 0 && !this.hasBurnedCaptions;
-    this.hasBurnedCaptions ||= masks.length > 0;
-    this.burnedCaptionMasks = masks;
 
-    const horizontalBarChanged =
-      (this.keepHorizontalBars || horizontalPercentage !== undefined) &&
-      this.setHorizontalBars(this.keepHorizontalBars ? 0 : horizontalPercentage);
+    const hadCaptions = this.hasBurnedCaptions;
+    if (subtitles && crop) {
+      const captions = subtitles.map((strip) => strip.caption).filter(Boolean);
+      const depth = (mask) => mask.bottom ? 1 - mask.y : mask.y + mask.h / mask.height;
+      const unsafe = subtitles.some((s) => s.protectedContent) || captions.some((mask) =>
+        depth(mask) - mask.h / mask.height < crop && depth(mask) > crop + 1e-6
+      );
+      if (unsafe) {
+        this.cleanStripSince = undefined;
+        this.protectedContentStreak++;
+        if (this.protectedContentStreak >= 2 || this.videoElem.paused) {
+          this.keepHorizontalBars = true;
+        }
+      } else {
+        this.protectedContentStreak = 0;
+        // Keep scanning the measured strip while the original is visible.
+        // A single difficult line should not disable cropping for the video.
+        if (this.keepHorizontalBars) {
+          this.cleanStripSince ??= time;
+          if (time - this.cleanStripSince >= 0.7 || this.videoElem.paused) {
+            this.keepHorizontalBars = false;
+          }
+        }
+      }
+
+      const masks = captions.filter((mask) => depth(mask) <= crop + 1e-6);
+      if (this.keepHorizontalBars) {
+        this.burnedCaptionMasks = [];
+        this.lastCaptionAt = undefined;
+      } else if (masks.length) {
+        this.burnedCaptionMasks = masks;
+        this.hasBurnedCaptions = true;
+        this.lastCaptionAt = time;
+      } else if (this.videoElem.paused || this.lastCaptionAt == null ||
+                 Math.abs(time - this.lastCaptionAt) >= 0.14) {
+        // Bridge one inconclusive sample, never carry a mask through a seek.
+        this.burnedCaptionMasks = [];
+      }
+    }
+
+    const horizontalBarChanged = this.setHorizontalBars(this.keepHorizontalBars ? 0 : percentage);
     const verticalBarChanged =
       verticalPercentage !== undefined && this.setVerticalBars(verticalPercentage);
-    if (!horizontalBarChanged && !verticalBarChanged && !scalingChanged) {
+    if (crop && percentage !== previous && this.videoElem.paused) {
+      this.barDetection.detectCaptions(this.videoElem, percentage, this.onCropSample);
+    }
+    if (!horizontalBarChanged && !verticalBarChanged && !edgeChanged &&
+        hadCaptions === this.hasBurnedCaptions) {
       this.renderBurnedCaptions();
       return;
     }
@@ -3115,6 +3171,8 @@ Video ready state: ${readyStateToString(videoElem?.readyState)}`);
     this.sizesChanged = true;
     await this.optionalFrame();
   };
+
+  onCropSample = wrapErrorHandler(this.scheduleBarSizeDetectionCallback);
 
   checkIfNeedToHideVideoOverlay() {
     if (!this.videoOverlay) return;

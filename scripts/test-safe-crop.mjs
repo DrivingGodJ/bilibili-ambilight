@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../src/scripts/libs/bar-detection.js', import.meta.url), 'utf8');
-const context = vm.createContext({ BARDETECTION_EDGE_RANGE: 32, performance });
+const context = vm.createContext({ BARDETECTION_EDGE_RANGE: 32, performance, setTimeout() {} });
 const module = new vm.SourceTextModule(source + '\nexport { workerCode };', { context });
 const deps = {
   './generic': { appendErrorStack() {}, requestIdleCallback() {}, SafeOffscreenCanvas: class {}, wrapErrorHandler: (fn) => fn },
@@ -309,10 +309,10 @@ const AutoCropGuard = new Function(
   '\n}'
 )();
 
-test('protectedContentStreak requires 2 consecutive protected frames before latching keepHorizontalBars', async () => {
-  const player = Object.assign(new AutoCropGuard(), {
+function cropPlayer() {
+  return Object.assign(new AutoCropGuard(), {
     videoElem: { seeking: false },
-    barDetection: { reset() {} },
+    barDetection: { reset() {}, clearCaptions() {}, detectCaptions() {} },
     renderBurnedCaptions() {},
     resetVideoParentElemStyle() {},
     async optionalFrame() {},
@@ -333,7 +333,10 @@ test('protectedContentStreak requires 2 consecutive protected frames before latc
       verticalBarsClipPercentage: 0,
     },
   });
+}
 
+test('protectedContentStreak requires 2 consecutive protected frames before latching keepHorizontalBars', async () => {
+  const player = cropPlayer();
   // 1 stray protected frame must not latch keepHorizontalBars
   await player.scheduleBarSizeDetectionCallback(12.5, 0, [{ protectedContent: true }]);
   assert.equal(player.keepHorizontalBars, false);
@@ -362,4 +365,203 @@ test('protectedContentStreak requires 2 consecutive protected frames before latc
   await player.resetAutoCrop(false);
   assert.equal(player.keepHorizontalBars, false);
   assert.equal(player.protectedContentStreak, 0);
+});
+
+function rectangle(image, x, y, width, height, color) {
+  for (let row = y; row < y + height; row++) {
+    for (let col = x; col < x + width; col++) {
+      image.data.set(color, (row * image.width + col) * 4);
+    }
+  }
+}
+
+test('green padding is unilateral, follows changing luma and is independent of letterboxing', async () => {
+  const image = frame({ margin: 0 });
+  for (let x = 0; x < 512; x++) {
+    rectangle(image, x, 0, 1, 4, [0, 110 + x % 140, 0]);
+  }
+  const result = await run(image);
+  assert.equal(result.bar.percentage, 0);
+  assert.deepEqual([...result.greenEdges], [4.5 / 512, 0, 0, 0]);
+  const other = frame({ margin: 0 });
+  rectangle(other, 509, 0, 3, 512, [0, 168, 0]);
+  rectangle(other, 0, 510, 512, 2, [0, 168, 0]);
+  assert.deepEqual([...(await run(other)).greenEdges], [0, 3.5 / 512, 2.5 / 512, 0]);
+});
+
+test('a green scene, small overlay or inset stripe must not change the frame', async () => {
+  for (const [y, w, h, color] of [
+    [0, 512, 120, [0, 168, 0]],
+    [0, 390, 4, [0, 235, 0]],
+    [3, 512, 4, [0, 168, 0]],
+    [0, 512, 4, [38, 168, 23]],
+  ]) {
+    const image = frame({ margin: 0 });
+    rectangle(image, 0, y, w, h, color);
+    assert.ok((await run(image)).greenEdges.every((n) => n === 0));
+  }
+});
+
+test('a moving chapter track and long lower caption do not collapse the measured crop', async () => {
+  for (const fill of [0, 65, 255, 480]) {
+    const image = frame();
+    rectangle(image, 0, 16, fill, 33, [30, 30, 30]);
+    for (const x of [35, 130, 280, 420]) {
+      if (x > fill) drawPattern(image, x, x + 32, 24, 40);
+    }
+    drawPattern(image, 80, 432, 467, 489);
+    const { bar, subtitleStrips } = await run(image);
+    assert.equal(bar.percentage, 12.5);
+    assert.equal(subtitleStrips[0].caption, undefined);
+    assert.equal(subtitleStrips[1].caption?.w, 352);
+  }
+});
+
+function sampleStrips(frame, depth = 64, fullHeight = 512, color = [0, 0, 0]) {
+  let result;
+  const worker = { postMessage(value) { result = value; } };
+  workerCode.call(worker);
+  worker.onmessage({ data: { type: 'captions', id: 7, frame, depth, fullHeight, color } });
+  if (result.error) throw result.error;
+  assert.equal(result.type, 'captions');
+  assert.equal(result.id, 7);
+  return result.strips;
+}
+
+test('packed strips use full-frame coordinates and separate short text from a logo or isolated noise', () => {
+  const image = frame({ margin: 256, edge: 16 });
+  image.height = 128;
+  drawPattern(image, 250, 262, 94, 114);
+  drawPattern(image, 418, 482, 94, 114);
+  rectangle(image, 50, 120, 1, 1, [255, 255, 255]);
+  const [, { caption }] = sampleStrips(image, 64, 512, [16, 16, 16]);
+  assert.equal(caption.y, (512 - 34) / 512);
+  assert.equal(caption.h, 20);
+  assert.equal(caption.w, 12);
+  assert.ok(caption.pixels.some((v, i) => i % 4 === 3 && v > 200));
+});
+
+test('two lines remain aligned in one transparent mask while crossing strokes trigger protection', () => {
+  const image = frame({ margin: 256 });
+  drawPattern(image, 110, 402, 459, 477);
+  drawPattern(image, 185, 327, 485, 500);
+  const [, { caption }] = sampleStrips(image);
+  assert.equal(caption.h, 41);
+  assert.equal(caption.w, 292);
+  assert.ok(caption.pixels.slice(19 * 292 * 4, 24 * 292 * 4).every((v) => !v));
+  drawPattern(image, 190, 322, 448, 467);
+  assert.equal(sampleStrips(image)[1].protectedContent, true);
+});
+
+test('a missed sample is bridged briefly, new text wins immediately and a real gap clears it', async () => {
+  const player = cropPlayer();
+  const line = { bottom: true, y: 0.91, h: 20, height: 512 };
+  const tick = async (time, caption) => {
+    player.videoElem.currentTime = time;
+    await player.scheduleBarSizeDetectionCallback(12.5, undefined, [{ caption }]);
+    return player.burnedCaptionMasks[0];
+  };
+  assert.equal(await tick(1, line), line);
+  assert.equal(await tick(1.09), line);
+  const next = { ...line };
+  assert.equal(await tick(1.18, next), next);
+  assert.equal(await tick(1.36), undefined);
+  await tick(2, line);
+  player.videoElem.paused = true;
+  assert.equal(await tick(2.06), undefined);
+});
+
+test('original bars are temporary when an inseparable caption is followed by clean strips', async () => {
+  const player = cropPlayer();
+  for (const t of [1, 1.1, 1.2, 2]) {
+    player.videoElem.currentTime = t;
+    await player.scheduleBarSizeDetectionCallback(t === 1 ? 12.5 : undefined, undefined,
+      t < 1.2 ? [{ protectedContent: true }] : []);
+    assert.equal(player.settings.horizontalBarsClipPercentage, t === 1 || t === 2 ? 12.5 : 0);
+  }
+});
+
+test('late worker masks after seek or source reset never replace the new line', () => {
+  const detector = new BarDetection();
+  const video = { currentTime: 10, seeking: false };
+  let calls = 0;
+  const pending = (id) => ({ id, video, time: 10, callback: () => { calls++; } });
+  detector.pendingCaption = pending(1);
+  detector.cancel();
+  detector.pendingCaption = pending(2);
+  detector.receiveCaptions({ id: 1, strips: [] });
+  assert.equal(calls, 0);
+  detector.receiveCaptions({ id: 2, strips: [] });
+  assert.equal(calls, 1);
+  detector.pendingCaption = pending(3);
+  detector.reset();
+  detector.receiveCaptions({ id: 3, strips: [] });
+  assert.equal(calls, 1);
+});
+
+test('the caption pass runs during geometry cooldown, samples strips only and refreshes a paused frame', () => {
+  const detector = new BarDetection();
+  detector.running = true;
+  const video = { currentTime: 5, videoWidth: 1280, videoHeight: 720, readyState: 4 };
+  const draws = [];
+  const messages = [];
+  const results = [];
+  detector.captionCanvas = { width: 1280, height: 178 };
+  detector.captionContext = {
+    drawImage(...args) { draws.push(args); },
+    getImageData(x, y, width, height) { return { width, height }; },
+  };
+  detector.worker = { isFallbackWorker: true, postMessage(data) { messages.push(data); } };
+  const sample = () => detector.detectCaptions(video, 12.5, (h, v, strips) => results.push(strips));
+  sample();
+  assert.equal(draws.length, 2);
+  assert.deepEqual(draws.map((args) => [args[2], args[4]]), [[0, 89], [631, 89]]);
+  assert.equal(messages[0].frame.height, 178);
+  video.currentTime = 5.1;
+  sample();
+  assert.equal(messages.length, 1);
+  video.paused = true;
+  sample();
+  assert.equal(messages.length, 2);
+  detector.receiveCaptions({ id: messages[0].id, strips: ['stale'] });
+  detector.receiveCaptions({ id: messages[1].id, strips: ['paused'] });
+  assert.deepEqual(results, [['paused']]);
+});
+
+test('a dark frame with subtitles still yields a mask at a locked crop', async () => {
+  const image = frame({ margin: 256 });
+  drawPattern(image, 96, 416, 470, 492);
+  const { bar, subtitleStrips } = await run(image, { current: 12.5 });
+  assert.equal(bar.percentage, undefined);
+  assert.ok(subtitleStrips.some((s) => s.caption?.bottom));
+  assert.ok(sampleStrips(image)[1].caption);
+});
+
+test('a seek while the worker is measuring cannot commit a crop the player never applied', async () => {
+  const videoElem = { seeking: true };
+  const detector = new BarDetection({
+    videoElem,
+    stats: {
+      updateBarDetectionImage() {}, updateBarDetectionResult() {},
+      addBarDetectionDuration() {}, updateBarDetectionInfo() {},
+    },
+  });
+  const result = await run(frame());
+  const samples = [];
+  detector.canvas = { width: 512, height: 512 };
+  detector.ctx = { drawImage() {} };
+  detector.worker = {
+    isFallbackWorker: true,
+    postMessage({ id }) {
+      detector.onWorkerMessageListener({ data: { ...result, id } });
+    },
+  };
+  const measure = () => detector.idleHandler(++detector.runId, {}, false, 0, true, 0,
+    false, 0, 1, false, 4, 20, 10, (h) => samples.push(h));
+  await measure();
+  assert.equal(detector.current.horizontal, undefined);
+  assert.equal(detector.history.horizontal.length, 0);
+  videoElem.seeking = false;
+  await measure();
+  assert.deepEqual(samples, [12.5]);
 });
